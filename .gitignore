@@ -1,0 +1,52 @@
+# Directories
+toolchain/
+output/
+
+# Firmware / images
+*.img
+*.swu
+*.bin
+*.hex
+*.elf
+*.dtb
+*.dtbo
+
+# Object / build artifacts
+*.o
+*.a
+*.ko
+*.so
+*.so.*
+*.lo
+*.la
+*.obj
+*.lib
+*.out
+
+# Debug / symbols
+*.dbg
+*.pdb
+*.map
+*.lst
+*.sym
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Logs / temp
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej

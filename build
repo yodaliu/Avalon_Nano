@@ -1,0 +1,744 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BUILD_TIME="$(date '+%H%M%S')"
+SRC_DIR="$(cd "$(dirname "$0")/"; pwd)"
+RESOURCE_DIR="${SRC_DIR}/resource"
+OUTPUT_DIR="${SRC_DIR}/output"
+TOOLCHAIN_DIR="${SRC_DIR}/toolchain"
+
+PRODUCT="Nano3"
+FINAL_IMG=""
+FINAL_SWU=""
+SWU_NAME=""
+SWU_SIG_FILE="${RESOURCE_DIR}/sw-description.sig"
+
+readonly TC_V2="Xuantie-900-gcc-linux-5.10.4-glibc-x86_64-V2.6.0"
+readonly TC_V2_TAR="${TC_V2}.tar.bz2"
+readonly TC_V2_URL="https://kendryte-download.canaan-creative.com/k230/toolchain/${TC_V2_TAR}"
+readonly TC_V3="Xuantie-900-gcc-linux-6.6.0-glibc-x86_64-V3.0.2"
+readonly TC_V3_TAR="Xuantie-900-gcc-linux-6.6.0-glibc-x86_64-V3.0.2-20250410.tar.gz"
+readonly TC_V3_URL="https://kendryte-download.canaan-creative.com/k230/downloads/dl/gcc/${TC_V3_TAR}"
+
+readonly SYSIMAGE_TAR="sysimages_20260323.tar.gz"
+readonly TOOL_TAR="tools_20260323.tar.gz"
+
+readonly KER_510="5.10.252"
+readonly KER_510_TAR="linux-${KER_510}.tar.gz"
+readonly KER_510_PATCHES_TAR="patches-${KER_510}.tar.gz"
+readonly KER_510_CONFIG="k230_nano3_factory_defconfig"
+readonly KER_510_DTB="k230_nano3_factory.dtb"
+
+readonly KER_66="6.6.134"
+readonly KER_66_TAR="linux-${KER_66}.tar.gz"
+readonly KER_66_PATCHES_TAR="patches-${KER_66}.tar.gz"
+readonly KER_66_CONFIG="k230_nano3_defconfig"
+readonly KER_66_DTB="k230_nano3_factory.dtb"
+
+readonly OPENSBI_SRC="opensbi-0.9"
+readonly OPENSBI_TAR="${OPENSBI_SRC}.tar.gz"
+
+CROSS_COMPILE_PREFIX=""
+OPENSBI_RISCV_ISA=""
+OPENSBI_SRC_DIR=""
+OPENSBI_PAYLOAD_OFFSET=""
+OPENSBI_PAYLOAD_FDT_ADDR=""
+KERNEL_VER=""
+IMG_KERNEL_VER=""
+FW_VERSION=""
+BUILD_DATE=""
+LINUX_IMG_FOR_RAW=""
+
+info() {
+    echo "[INFO] $*"
+}
+
+warn() {
+    echo "[WARN] $*"
+}
+
+error() {
+    echo "[ERROR] $*" >&2
+}
+
+abort() {
+    echo "[ABORT] $*" >&2
+    exit 1
+}
+
+require_file() {
+    local path="$1"
+    local msg="${2:-Missing file: ${path}}"
+    [ -f "${path}" ] || {
+        error "${msg}"
+        return 1
+    }
+}
+
+require_cmd() {
+    local cmd="$1"
+    local msg="$2"
+    command -v "${cmd}" >/dev/null 2>&1 || {
+        error "${msg}"
+        return 1
+    }
+}
+
+detect_cross_compile_prefix() {
+    local bindir="$1"
+    local p
+
+    for p in \
+        "riscv64-unknown-linux-gnu-" \
+        "riscv64-linux-gnu-" \
+        "riscv64-unknown-elf-"
+    do
+        if [ -x "${bindir}/${p}gcc" ]; then
+            echo "${p}"
+            return 0
+        fi
+    done
+
+    local gccbin
+    gccbin="$(find "${bindir}" -maxdepth 1 -type f -name '*gcc' | head -n1 || true)"
+    [ -n "${gccbin}" ] || {
+        error "No RISC-V gcc found under ${bindir}"
+        return 1
+    }
+    basename "${gccbin}" | sed 's/gcc$//'
+}
+
+activate_toolchain() {
+    local tc_root="$1"
+    local bindir="${tc_root}/bin"
+
+    [ -d "${bindir}" ] || {
+        error "Toolchain bin dir missing: ${bindir}"
+        return 1
+    }
+
+    CROSS_COMPILE_PREFIX="$(detect_cross_compile_prefix "${bindir}")"
+    export PATH="${bindir}:${PATH}"
+    export ARCH=riscv
+    export CROSS_COMPILE="${CROSS_COMPILE_PREFIX}"
+
+    info "Toolchain activated: ${tc_root}"
+    info "CROSS_COMPILE=${CROSS_COMPILE_PREFIX}"
+}
+
+prepare_toolchain() {
+    local tc_name="$1"
+    local tc_tar="$2"
+    local tc_url="$3"
+    local tar_mode="$4"
+    local opensbi_isa="$5"
+    local tc_desc="$6"
+    local tc_root="${TOOLCHAIN_DIR}/${tc_name}"
+
+    if [ ! -d "${tc_root}/bin" ]; then
+        info "Extracting ${tc_desc}..."
+        if [ ! -f "${TOOLCHAIN_DIR}/${tc_tar}" ]; then
+            info "Downloading ${tc_desc}..."
+            wget -q --show-progress -P "${TOOLCHAIN_DIR}" "${tc_url}"
+        fi
+
+        case "${tar_mode}" in
+            z) tar zxf "${TOOLCHAIN_DIR}/${tc_tar}" -C "${TOOLCHAIN_DIR}" ;;
+            j) tar jxf "${TOOLCHAIN_DIR}/${tc_tar}" -C "${TOOLCHAIN_DIR}" ;;
+            *)
+                error "Unsupported tar mode '${tar_mode}' for ${tc_tar}"
+                return 1
+                ;;
+        esac
+    fi
+
+    activate_toolchain "${tc_root}"
+    OPENSBI_RISCV_ISA="${opensbi_isa}"
+    info "OpenSBI ISA=${OPENSBI_RISCV_ISA}"
+}
+
+prepare_toolchain_k510() {
+    prepare_toolchain \
+        "${TC_V2}" \
+        "${TC_V2_TAR}" \
+        "${TC_V2_URL}" \
+        "j" \
+        "rv64imafdcv" \
+        "toolchain V2.6.0 (kernel ${KER_510})"
+}
+
+prepare_toolchain_k66() {
+    prepare_toolchain \
+        "${TC_V3}" \
+        "${TC_V3_TAR}" \
+        "${TC_V3_URL}" \
+        "z" \
+        "rv64imafdcv_zicsr_zifencei" \
+        "toolchain V3.0.2 (kernel ${KER_66})"
+}
+
+prepare_resource() {
+    require_file "${RESOURCE_DIR}/${SYSIMAGE_TAR}" \
+        "Missing sysimage tarball: ${RESOURCE_DIR}/${SYSIMAGE_TAR}"
+    require_file "${RESOURCE_DIR}/${TOOL_TAR}" \
+        "Missing tools tarball: ${RESOURCE_DIR}/${TOOL_TAR}"
+
+    rm -rf "${OUTPUT_DIR}"
+    mkdir -p "${OUTPUT_DIR}"
+
+    tar zxf "${RESOURCE_DIR}/${SYSIMAGE_TAR}" -C "${OUTPUT_DIR}"
+    tar zxf "${RESOURCE_DIR}/${TOOL_TAR}" -C "${OUTPUT_DIR}"
+    info "Resource extracted -> ${OUTPUT_DIR}/"
+}
+
+prepare_kernel_source() {
+    local tarball="$1"
+    local label="$2"
+    local out_var="$3"
+    local cfgdir=""
+    local src_dir=""
+
+    require_file "${RESOURCE_DIR}/${tarball}" \
+        "Missing ${label} tarball: ${RESOURCE_DIR}/${tarball}"
+
+    mkdir -p "${OUTPUT_DIR}/kernel"
+    tar zxf "${RESOURCE_DIR}/${tarball}" -C "${OUTPUT_DIR}/kernel"
+
+    cfgdir="$(find "${OUTPUT_DIR}/kernel" -type d -path '*/arch/riscv/configs' 2>/dev/null | head -n1 || true)"
+    if [ -n "${cfgdir}" ]; then
+        src_dir="$(dirname "$(dirname "$(dirname "${cfgdir}")")")"
+    fi
+
+    if [ -z "${src_dir}" ] || [ ! -f "${src_dir}/Makefile" ]; then
+        error "Unable to locate extracted ${label} source tree"
+        return 1
+    fi
+
+    printf -v "${out_var}" '%s' "${src_dir}"
+    info "${label} source extracted -> ${src_dir}"
+}
+
+apply_kernel_patches() {
+    local patches_tar="$1"
+    local kernel_src_dir="$2"
+    local patches_dir="${OUTPUT_DIR}/kernel/_patches"
+
+    require_file "${RESOURCE_DIR}/${patches_tar}" \
+        "Missing patches tarball: ${RESOURCE_DIR}/${patches_tar}"
+
+    mkdir -p "${patches_dir}"
+    tar zxf "${RESOURCE_DIR}/${patches_tar}" -C "${patches_dir}"
+
+    local pf
+    for pf in $(find "${patches_dir}" -name '*.patch' -type f | sort); do
+        info "Applying patch: $(basename "${pf}")"
+        patch -d "${kernel_src_dir}" -p1 < "${pf}"
+    done
+
+    # patch(1) creates new files without execute permission;
+    # fix up any shell scripts that were added by the patches.
+    find "${kernel_src_dir}" -name '*.sh' -type f ! -perm -111 -exec chmod +x {} +
+
+    info "All patches applied to ${kernel_src_dir}"
+}
+
+prepare_opensbi() {
+    local opensbi_extract_dir="${OUTPUT_DIR}/opensbi"
+    local candidate=""
+    local makefile=""
+
+    require_file "${RESOURCE_DIR}/${OPENSBI_TAR}" \
+        "Missing OpenSBI source tarball: ${RESOURCE_DIR}/${OPENSBI_TAR}"
+
+    mkdir -p "${opensbi_extract_dir}"
+    tar zxf "${RESOURCE_DIR}/${OPENSBI_TAR}" -C "${opensbi_extract_dir}"
+
+    if [ -f "${opensbi_extract_dir}/${OPENSBI_SRC}/Makefile" ]; then
+        candidate="${opensbi_extract_dir}/${OPENSBI_SRC}"
+    elif [ -f "${opensbi_extract_dir}/Makefile" ]; then
+        candidate="${opensbi_extract_dir}"
+    else
+        makefile="$(find "${opensbi_extract_dir}" -maxdepth 3 -type f -name 'Makefile' 2>/dev/null | head -n1 || true)"
+        [ -n "${makefile}" ] && candidate="$(dirname "${makefile}")"
+    fi
+
+    if [ -z "${candidate}" ] || [ ! -f "${candidate}/Makefile" ]; then
+        error "Unable to locate extracted OpenSBI source tree"
+        return 1
+    fi
+
+    OPENSBI_SRC_DIR="${candidate}"
+    info "OpenSBI source extracted -> ${OPENSBI_SRC_DIR}"
+}
+
+kernel_make() {
+    local src_dir="$1"
+    shift
+    make -C "${src_dir}" ARCH=riscv CROSS_COMPILE="${CROSS_COMPILE_PREFIX}" "$@"
+}
+
+build_and_package_linux_system() {
+    local kernel_image="$1"
+    local dtb="$2"
+    local padded_name="$3"
+    local tools_dir="${OUTPUT_DIR}/tools"
+    local opensbi_extra_args=()
+
+    require_file "${kernel_image}" "Missing kernel image: ${kernel_image}"
+    require_file "${dtb}" "Missing kernel dtb: ${dtb}"
+    require_file "${tools_dir}/k230_priv_gzip" "Missing tool: ${tools_dir}/k230_priv_gzip"
+    require_file "${tools_dir}/mkimage" "Missing tool: ${tools_dir}/mkimage"
+    require_file "${tools_dir}/firmware_gen.py" "Missing tool: ${tools_dir}/firmware_gen.py"
+
+    info "Image: $(ls -lh "${kernel_image}" | awk '{print $5}')"
+    info "Building OpenSBI fw_payload..."
+
+    # OpenSBI make clean does not remove generated linker scripts.
+    # Remove build/ to avoid stale FW_PAYLOAD_OFFSET and toolchain settings.
+    [ -n "${OPENSBI_PAYLOAD_OFFSET}" ] && \
+        opensbi_extra_args+=(FW_PAYLOAD_OFFSET="${OPENSBI_PAYLOAD_OFFSET}")
+    [ -n "${OPENSBI_PAYLOAD_FDT_ADDR}" ] && \
+        opensbi_extra_args+=(FW_PAYLOAD_FDT_ADDR="${OPENSBI_PAYLOAD_FDT_ADDR}")
+
+    rm -rf "${OPENSBI_SRC_DIR}/build"
+    make -C "${OPENSBI_SRC_DIR}" \
+        PLATFORM=generic \
+        CROSS_COMPILE="${CROSS_COMPILE_PREFIX}" \
+        PLATFORM_RISCV_ISA="${OPENSBI_RISCV_ISA}" \
+        PLATFORM_RISCV_ABI=lp64d \
+        FW_PAYLOAD=y FW_PAYLOAD_PATH="${kernel_image}" \
+        K230_LITTLE_CORE=1 FW_TEXT_START=0x0 \
+        "${opensbi_extra_args[@]}" \
+        -j"$(nproc)"
+
+    info "Packaging linux_system.bin..."
+    pushd "${OUTPUT_DIR}" >/dev/null
+    cp "${OPENSBI_SRC_DIR}/build/platform/generic/firmware/fw_payload.bin" .
+    "${tools_dir}/k230_priv_gzip" -n8 -f -k fw_payload.bin
+
+    python3 -c "
+from pathlib import Path
+p = Path('fw_payload.bin.gz')
+d = bytearray(p.read_bytes())
+d[2] = 0x09
+p.write_bytes(d)
+"
+
+    printf '\x00\x00' > rd
+    cp "${dtb}" k230-nano3.dtb
+    "${tools_dir}/mkimage" -A riscv -O linux -T multi -C gzip \
+        -a 0x0 -e 0x0 -n "linux" \
+        -d fw_payload.bin.gz:rd:k230-nano3.dtb ulinux.bin
+    cp ulinux.bin ulinux.bin.t
+    python3 "${tools_dir}/firmware_gen.py" -i ulinux.bin.t -o linux_system.bin -n
+
+    # Pad to 8MB (NAND partition size) for kdimg
+    python3 - "${padded_name}" <<'PY'
+import sys
+
+data = open("linux_system.bin", "rb").read()
+data += b"\xff" * (8 * 1024 * 1024 - len(data))
+open(sys.argv[1], "wb").write(data)
+PY
+    popd >/dev/null
+
+    info "linux_system.bin: $(ls -lh "${OUTPUT_DIR}/linux_system.bin" | awk '{print $5}')"
+}
+
+build_selected_kernel() {
+    local build_desc=""
+    local kernel_src_dir=""
+    local config_mode=""
+    local config_target=""
+    local dtb_make_target=""
+    local dtb_path=""
+    local padded_name=""
+    local kernel_image=""
+    local build_targets=()
+
+    case "${KERNEL_VER}" in
+        factory)
+            build_desc="Linux ${KER_510} kernel"
+            prepare_toolchain_k510
+            prepare_opensbi
+            prepare_kernel_source "${KER_510_TAR}" "Kernel" kernel_src_dir
+            apply_kernel_patches "${KER_510_PATCHES_TAR}" "${kernel_src_dir}"
+            OPENSBI_PAYLOAD_OFFSET="0x200000"
+            OPENSBI_PAYLOAD_FDT_ADDR="0x02000000"
+            config_mode="copy_defconfig"
+            config_target="${KER_510_CONFIG}"
+            build_targets=(Image)
+            dtb_make_target="kendryte/${KER_510_DTB}"
+            dtb_path="${kernel_src_dir}/arch/riscv/boot/dts/kendryte/${KER_510_DTB}"
+            padded_name="linux_factory_padded.bin"
+            ;;
+        6.6)
+            build_desc="Linux ${KER_66} kernel"
+            prepare_toolchain_k66
+            prepare_opensbi
+            prepare_kernel_source "${KER_66_TAR}" "Kernel" kernel_src_dir
+            apply_kernel_patches "${KER_66_PATCHES_TAR}" "${kernel_src_dir}"
+            # Keep payload offset small enough for Nano3 bootloader unzip buffer.
+            OPENSBI_PAYLOAD_OFFSET="0x200000"
+            OPENSBI_PAYLOAD_FDT_ADDR="0x02000000"
+            config_mode="make_defconfig"
+            config_target="${KER_66_CONFIG}"
+            build_targets=(Image)
+            dtb_make_target="canaan/${KER_66_DTB}"
+            dtb_path="${kernel_src_dir}/arch/riscv/boot/dts/canaan/${KER_66_DTB}"
+            padded_name="linux_66_padded.bin"
+            ;;
+        *)
+            abort "Invalid kernel selection: ${KERNEL_VER}"
+            ;;
+    esac
+
+    echo
+    info "---- Building ${build_desc} ----"
+
+    case "${config_mode}" in
+        make_defconfig)
+            kernel_make "${kernel_src_dir}" "${config_target}"
+            ;;
+        copy_defconfig)
+            require_file "${kernel_src_dir}/arch/riscv/configs/${config_target}" \
+                "Missing kernel config: ${kernel_src_dir}/arch/riscv/configs/${config_target}"
+            cp "${kernel_src_dir}/arch/riscv/configs/${config_target}" "${kernel_src_dir}/.config"
+            kernel_make "${kernel_src_dir}" olddefconfig
+            ;;
+        *)
+            error "Unsupported kernel config mode: ${config_mode}"
+            return 1
+            ;;
+    esac
+
+    kernel_make "${kernel_src_dir}" "${build_targets[@]}" -j"$(nproc)"
+
+    if [ -n "${dtb_make_target}" ]; then
+        # Build DTB explicitly for flows that pin a specific board DTB.
+        kernel_make "${kernel_src_dir}" "${dtb_make_target}"
+    fi
+
+    kernel_image="${kernel_src_dir}/arch/riscv/boot/Image"
+    require_file "${dtb_path}" "Missing kernel dtb after build: ${dtb_path}"
+
+    build_and_package_linux_system "${kernel_image}" "${dtb_path}" "${padded_name}"
+    LINUX_IMG_FOR_RAW="${OUTPUT_DIR}/${padded_name}"
+}
+
+prepare_app_ubi() {
+    local app_ubi="${OUTPUT_DIR}/sysimages/app.ubi"
+    require_file "${app_ubi}" "Missing prebuilt app image: ${app_ubi}"
+    info "app.ubi (prebuilt): $(ls -lh "${app_ubi}" | awk '{print $5}')"
+}
+
+gen_img() {
+    local data_ubi="${OUTPUT_DIR}/sysimages/data.ubi"
+
+    require_file "${LINUX_IMG_FOR_RAW}" "Missing padded linux image: ${LINUX_IMG_FOR_RAW}"
+
+    if [ -f "${data_ubi}" ]; then
+        info "data.ubi detected, image will include data partition"
+    else
+        warn "data.ubi not found; image will not overwrite data partition"
+    fi
+
+    python3 - "${SRC_DIR}" "${FINAL_IMG}" "${LINUX_IMG_FOR_RAW}" "${data_ubi}" <<'PY'
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1])
+out = Path(sys.argv[2])
+linux_img = Path(sys.argv[3])
+data_ubi = Path(sys.argv[4])
+
+parts = [
+    (0x000000, 0x080000, src / "output/sysimages/uboot_spl.bin"),
+    (0x080000, 0x080000, src / "output/sysimages/uboot_spl.bin"),
+    (0x100000, 0x100000, src / "output/sysimages/uboot.bin"),
+    (0x200000, 0x100000, src / "output/sysimages/uboot.bin"),
+    (0x300000, 0x080000, src / "output/sysimages/uboot_env.bin"),
+    (0x380000, 0x080000, src / "output/sysimages/uboot_env.bin"),
+    (0x400000, 0x800000, linux_img),
+    (0xC00000, 0x800000, linux_img),
+    (0x1400000, 0x1800000, src / "output/sysimages/rootfs.ubi"),
+    (0x2C00000, 0x1800000, src / "output/sysimages/rootfs.ubi"),
+    (0x4400000, 0x1000000, src / "output/sysimages/app.ubi"),
+    (0x5400000, 0x1000000, src / "output/sysimages/app.ubi"),
+]
+
+if data_ubi.is_file():
+    parts.append((0x6400000, 0x1C00000, data_ubi))
+    size = 0x8000000  # 128MiB
+else:
+    # Keep output up to data partition start to avoid erasing existing /data.
+    size = max(off + psize for off, psize, _ in parts)
+
+with out.open("wb") as f:
+    chunk = b"\xFF" * (1024 * 1024)
+    for _ in range(size // len(chunk)):
+        f.write(chunk)
+
+with out.open("r+b") as f:
+    for off, psize, path in parts:
+        data = path.read_bytes()
+        if len(data) > psize:
+            raise SystemExit(f"{path} too large ({len(data)} > {psize})")
+        f.seek(off)
+        f.write(data)
+PY
+
+    info "IMG: ${FINAL_IMG} ($(ls -lh "${FINAL_IMG}" | awk '{print $5}'))"
+}
+
+sha256_file() {
+    sha256sum "$1" | awk '{print $1}'
+}
+
+find_optional_file() {
+    local pattern="$1"
+    shift
+    find "$@" -maxdepth 1 -type f -name "${pattern}" 2>/dev/null | sort | head -n1 || true
+}
+
+gen_swu() {
+    local tools_dir="${OUTPUT_DIR}/tools"
+    local sw_desc=""
+    local uboot_spl="${OUTPUT_DIR}/sysimages/uboot_spl.bin"
+    local uboot_bin="${OUTPUT_DIR}/sysimages/uboot.bin"
+    local linux_bin="${OUTPUT_DIR}/linux_system.bin"
+    local rootfs_ubi="${OUTPUT_DIR}/sysimages/rootfs.ubi"
+    local app_ubi="${OUTPUT_DIR}/sysimages/app.ubi"
+    local spl_name="swap_fn_u-boot-spl.bin"
+    local uboot_name="fn_ug_u-boot.bin"
+    local linux_name="linux_system.bin"
+    local rootfs_name="rootfs_a.ubi"
+    local app_name="app_a.ubi"
+    local swu_workdir=""
+    local swu_payloads=()
+    local aup_src=""
+    local aup_name=""
+    local post_script_src=""
+    local post_script_name=""
+    local sha_spl=""
+    local sha_uboot=""
+    local sha_linux=""
+    local sha_rootfs=""
+    local sha_app=""
+    local sha_aup=""
+    local sha_post=""
+
+    require_file "${uboot_spl}" "Missing uboot spl image for swu: ${uboot_spl}"
+    require_file "${uboot_bin}" "Missing uboot image for swu: ${uboot_bin}"
+    require_file "${linux_bin}" "Missing linux image for swu: ${linux_bin}"
+    require_file "${rootfs_ubi}" "Missing rootfs image for swu: ${rootfs_ubi}"
+    require_file "${app_ubi}" "Missing app image for swu: ${app_ubi}"
+    require_cmd cpio "'cpio' is required to build .swu packages"
+    require_cmd sha256sum "'sha256sum' is required to build .swu packages"
+
+    SWU_NAME="heater_nano3_all_k${IMG_KERNEL_VER}_${BUILD_DATE}${FW_VERSION}_${BUILD_TIME}.swu"
+    FINAL_SWU="${OUTPUT_DIR}/${SWU_NAME}"
+    swu_workdir="$(mktemp -d "${OUTPUT_DIR}/.swu_tmp.XXXXXX")"
+
+    aup_src="$(find_optional_file 'APP_*.aup' "${tools_dir}" "${OUTPUT_DIR}/sysimages" "${RESOURCE_DIR}" "${SRC_DIR}")"
+    [ -n "${aup_src}" ] && aup_name="$(basename "${aup_src}")"
+
+    post_script_src="$(find_optional_file 'miner_upgrade_post.sh' "${tools_dir}" "${RESOURCE_DIR}" "${SRC_DIR}")"
+    [ -n "${post_script_src}" ] && post_script_name="$(basename "${post_script_src}")"
+
+    {
+        cp "${uboot_spl}" "${swu_workdir}/${spl_name}"
+        cp "${uboot_bin}" "${swu_workdir}/${uboot_name}"
+        cp "${linux_bin}" "${swu_workdir}/${linux_name}"
+        cp "${rootfs_ubi}" "${swu_workdir}/${rootfs_name}"
+        cp "${app_ubi}" "${swu_workdir}/${app_name}"
+
+        sha_spl="$(sha256_file "${swu_workdir}/${spl_name}")"
+        sha_uboot="$(sha256_file "${swu_workdir}/${uboot_name}")"
+        sha_linux="$(sha256_file "${swu_workdir}/${linux_name}")"
+        sha_rootfs="$(sha256_file "${swu_workdir}/${rootfs_name}")"
+        sha_app="$(sha256_file "${swu_workdir}/${app_name}")"
+
+        sw_desc="${swu_workdir}/sw-description"
+        cat > "${sw_desc}" <<EOF_SW
+software =
+{
+    version = "0.1.0";
+    description = "Firmware update for heater Project";
+    hardware-compatibility: [ "1.0", "1.2", "1.3"];
+
+    images: (
+        {
+            filename = "${spl_name}";
+            device = "uboot_spl_partition:/dev/mtd0:/dev/mtd1";
+            type = "flash";
+            sha256 = "${sha_spl}";
+        },
+        {
+            filename = "${uboot_name}";
+            device = "uboot_partition:/dev/mtd2:/dev/mtd3";
+            type = "flash";
+            sha256 = "${sha_uboot}";
+        },
+        {
+            filename = "${linux_name}";
+            device = "linux_partition:/dev/mtd6:/dev/mtd7";
+            type = "flash";
+            sha256 = "${sha_linux}";
+        },
+        {
+            filename = "${rootfs_name}";
+            device = "rootfs_partition:/dev/mtd8:/dev/mtd9";
+            type = "flash";
+            sha256 = "${sha_rootfs}";
+        },
+        {
+            filename = "${app_name}";
+            device = "app_partition:/dev/mtd10:/dev/mtd11";
+            type = "flash";
+            sha256 = "${sha_app}";
+        }
+    );
+EOF_SW
+
+        if [ -n "${aup_src}" ]; then
+            cp "${aup_src}" "${swu_workdir}/${aup_name}"
+            sha_aup="$(sha256_file "${swu_workdir}/${aup_name}")"
+            cat >> "${sw_desc}" <<EOF_SW
+
+    files: (
+        {
+            filename = "${aup_name}";
+            path = "/upgrade_aup";
+            device = "ubi2_0";
+            filesystem = "ubifs";
+            sha256 = "${sha_aup}";
+        }
+    );
+EOF_SW
+        fi
+
+        if [ -n "${post_script_src}" ]; then
+            cp "${post_script_src}" "${swu_workdir}/${post_script_name}"
+            sha_post="$(sha256_file "${swu_workdir}/${post_script_name}")"
+            cat >> "${sw_desc}" <<EOF_SW
+
+    scripts: (
+        {
+            filename = "${post_script_name}";
+            type = "postinstall";
+            sha256 = "${sha_post}";
+        }
+    );
+EOF_SW
+        fi
+
+        cat >> "${sw_desc}" <<'EOF_SW'
+}
+EOF_SW
+
+        swu_payloads=(sw-description)
+        if [ -f "${SWU_SIG_FILE}" ]; then
+            cp "${SWU_SIG_FILE}" "${swu_workdir}/sw-description.sig"
+            swu_payloads+=(sw-description.sig)
+        else
+            warn "Missing ${SWU_SIG_FILE}, stop generating SWU."
+            rm -rf "${swu_workdir}"
+            return 1
+        fi
+
+        swu_payloads+=(
+            "${spl_name}"
+            "${uboot_name}"
+            "${linux_name}"
+            "${rootfs_name}"
+            "${app_name}"
+        )
+        [ -n "${aup_src}" ] && swu_payloads+=("${aup_name}")
+        [ -n "${post_script_src}" ] && swu_payloads+=("${post_script_name}")
+
+        (
+            cd "${swu_workdir}"
+            printf '%s\n' "${swu_payloads[@]}" | cpio -o -H crc > "${FINAL_SWU}"
+        )
+    } || {
+        rm -rf "${swu_workdir}"
+        return 1
+    }
+
+    rm -rf "${swu_workdir}"
+    info "SWU: ${FINAL_SWU} ($(ls -lh "${FINAL_SWU}" | awk '{print $5}'))"
+}
+
+prompt_kernel_version() {
+    local kinput=""
+
+    echo
+    info "Please select Kernel version [k]"
+    echo "(0) factory (${KER_510}, build from source)"
+    echo "(1) development (${KER_66}, build from source)"
+    read -r -p $'\nYour Choice [0]: ' kinput
+    kinput="${kinput:-0}"
+
+    case "${kinput}" in
+        0)
+            KERNEL_VER="factory"
+            IMG_KERNEL_VER="5.10"
+            info "Kernel: ${KER_510} (build from source)"
+            ;;
+        1)
+            KERNEL_VER="6.6"
+            IMG_KERNEL_VER="6.6"
+            info "Kernel: ${KER_66} (build from source)"
+            ;;
+        *)
+            abort "Invalid kernel selection"
+            ;;
+    esac
+}
+
+prompt_fw_version() {
+    local vinput=""
+    local img_name=""
+
+    echo
+    read -r -p "[INFO] Please input version num [nn]: " vinput
+    vinput="${vinput:-00}"
+    [[ "${vinput}" =~ ^[0-9]{1,2}$ ]] || abort "Version must be 1-2 digits"
+    [ "${#vinput}" -eq 1 ] && vinput="0${vinput}"
+
+    FW_VERSION="${vinput:0:2}"
+    BUILD_DATE="$(date '+%Y%m%d')"
+
+    img_name="heater_nano3_all_k${IMG_KERNEL_VER}_${BUILD_DATE}${FW_VERSION}_${BUILD_TIME}.img"
+    FINAL_IMG="${OUTPUT_DIR}/${img_name}"
+
+    echo
+    info "Version: ${FW_VERSION}"
+    info "Output image: ${img_name}"
+    echo
+}
+
+print_summary() {
+    echo
+    echo "Build ${PRODUCT} (kernel=${KERNEL_VER}) Success!"
+    echo "Output: ${OUTPUT_DIR}/"
+    ls -lh "${OUTPUT_DIR}"/*.img 2>/dev/null | awk '{print "  "$NF"  "$5}'
+    ls -lh "${OUTPUT_DIR}"/*.swu 2>/dev/null | awk '{print "  "$NF"  "$5}'
+    echo
+}
+
+main() {
+    echo
+    info "Source path: ${SRC_DIR}"
+    prompt_kernel_version
+    prompt_fw_version
+    prepare_resource
+    build_selected_kernel
+    prepare_app_ubi
+    gen_img
+    gen_swu
+    print_summary
+}
+
+main "$@"

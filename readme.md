@@ -1,0 +1,3 @@
+- Based on https://orca.pet/nanojb/. GNU nano has been added to the rootfs.
+- This is for Linux kernel compilation and does not affect BTC mining.
+- Place the vanilla kernel tarballs `linux-6.6.134.tar.gz` and `linux-5.10.252.tar.gz` in `resource/` and run `./build`.
